@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use bytes::Bytes;
-use zerocopy::{FromBytes, Immutable, KnownLayout, NetworkEndian, U16, Unaligned};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, NetworkEndian, U16};
 
 pub const PACKET_SIZE_LIMIT: u16 = 512;
 pub const HEADER_SIZE: u8 = 12;
@@ -20,12 +20,70 @@ impl DnsPacket {
     }
 
     pub fn get_header(&self) -> &Header {
-        Header::ref_from_bytes(&self.0).unwrap()
+        Header::ref_from_bytes(&self.0[..HEADER_SIZE as usize]).unwrap()
+    }
+
+    pub fn get_questions(&self) -> impl Iterator<Item = Question<'_>> {
+        let header = self.get_header();
+        let data = &self.0[HEADER_SIZE as usize..];
+
+        let mut idx: usize = 0;
+        let mut questions = vec![];
+
+        for _ in 0..header.qdcount.get() {
+            // is the name field a a compressed pointer?
+            if data[idx] & 4 << 0b1100 != 0 {
+                todo!()
+            } else {
+                let names = parse_names(data);
+                idx += 1;
+
+                let rtype = match u16::from_be_bytes(data[idx..idx + 1].try_into().unwrap()) {
+                    1 => RType::A,
+                    2 => RType::NS,
+                    3 => RType::MD,
+                    _ => unimplemented!(),
+                };
+
+                idx += 2;
+
+                let class = match u16::from_be_bytes(data[idx..idx + 1].try_into().unwrap()) {
+                    1 => Class::IN,
+                    _ => unimplemented!(),
+                };
+
+                idx += 2;
+
+                questions.push(Question {
+                    names,
+                    rtype,
+                    class,
+                });
+            }
+        }
+        questions.into_iter()
+    }
+
+    pub fn get_records(&self) -> &[Record<'_>] {
+        todo!()
     }
 }
 
-#[derive(FromBytes, KnownLayout, Immutable)]
-#[repr(C, packed)]
+fn parse_names(data: &[u8]) -> Vec<Label<'_>> {
+    let mut names = vec![];
+    let mut idx = 0;
+    let mut len = data[0];
+
+    while len != 0 {
+        idx += 1;
+        names.push(Label::from_slice(&data[idx..idx + len as usize]));
+        idx += len as usize;
+        len = data[idx];
+    }
+    names
+}
+
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable)]
 pub struct Header {
     id: U16<NetworkEndian>,
     flags: U16<NetworkEndian>,
@@ -35,14 +93,56 @@ pub struct Header {
     arcount: U16<NetworkEndian>,
 }
 
+pub struct HeaderFlags(U16<NetworkEndian>);
+
+impl HeaderFlags {
+    pub fn new(aa: bool, tr: bool, rd: bool, ra: bool, rc: RCode) -> Self {
+        let mut flags: u16 = 0;
+
+        flags |= (aa as u16) << 10;
+        flags |= (tr as u16) << 9;
+        flags |= (rd as u16) << 8;
+        flags |= (ra as u16) << 7;
+
+        let rc = match rc {
+            RCode::NoError => 0,
+            RCode::FormatError => 1,
+            RCode::ServerFailure => 2,
+            RCode::NameError => 3,
+            RCode::NotImplemented => 4,
+            RCode::Refused => 5,
+        };
+
+        flags |= rc;
+
+        HeaderFlags(U16::from(flags))
+    }
+}
+
 impl Header {
+    pub fn new(
+        id: u16,
+        flags: HeaderFlags,
+        q_count: u16,
+        an_count: u16,
+        ns_count: u16,
+        ar_count: u16,
+    ) -> Self {
+        Header {
+            id: id.into(),
+            flags: flags.0,
+            qdcount: q_count.into(),
+            ancount: an_count.into(),
+            nscount: ns_count.into(),
+            arcount: ar_count.into(),
+        }
+    }
     pub fn id(&self) -> u16 {
         self.id.get()
     }
 
     pub fn qr(&self) -> QR {
-        let flags = self.flags.get();
-        match flags >> 15 {
+        match self.flags.get() >> 15 {
             0 => QR::Query,
             1 => QR::Response,
             _ => unreachable!(),
@@ -125,23 +225,54 @@ pub enum QR {
     Response,
 }
 
-pub struct Question<'a> {
-    name: &'a [u8],
-    // 2 bytes - field is named "type", record type
-    rtype: RecordType,
-    // class
-    class: u16,
+pub struct Label<'a>(&'a str);
+
+impl<'a> Label<'a> {
+    fn from_slice(data: &'a [u8]) -> Self {
+        Label(str::from_utf8(data).expect("this has to work"))
+    }
 }
 
-pub struct Record<'a> {
-    name: &'a [u8],
+pub struct Question<'a> {
+    names: Vec<Label<'a>>,
     // 2 bytes - field is named "type", record type
-    rtype: RecordType,
-    class: u16,
+    rtype: RType,
+    // class
+    class: Class,
+}
+
+enum QType {}
+
+pub struct Record<'a> {
+    names: Vec<Label<'a>>,
+    // 2 bytes - field is named "type", record type
+    rtype: RType,
+    class: Class,
     // Time-To-Live, i.e. how long a record can be cached before it should be requeried.
     ttl: u32,
     // Length of the record type specific data.
     len: u16,
 }
 
-enum RecordType {}
+enum RType {
+    A = 1,
+    NS = 2,
+    MD = 3,
+}
+
+enum Class {
+    IN = 1,
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn zerocopy() {
+        let f = U16::<NetworkEndian>::from(0x8180);
+
+        assert_eq!(f.get(), 0x8180);
+        assert_eq!(f.as_bytes(), &[0x81, 0x80]);
+    }
+}
