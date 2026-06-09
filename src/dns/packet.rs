@@ -8,6 +8,8 @@ pub const HEADER_SIZE: u8 = 12;
 pub const LABEL_SIZE_LIMI: u8 = 63;
 pub const NAME_SIZE_LIMIT: u8 = 255;
 
+const NAME_PTR_MASK: u16 = 0xC000;
+
 pub struct DnsPacket(Bytes);
 
 impl DnsPacket {
@@ -24,42 +26,60 @@ impl DnsPacket {
     }
 
     pub fn get_questions(&self) -> impl Iterator<Item = Question<'_>> {
-        let header = self.get_header();
-        let data = &self.0[HEADER_SIZE as usize..];
+        let data = &self.0;
 
-        let mut idx: usize = 0;
+        let mut idx = HEADER_SIZE as usize;
         let mut questions = vec![];
 
-        for _ in 0..header.qdcount.get() {
-            // is the name field a a compressed pointer?
-            if data[idx] & 4 << 0b1100 != 0 {
-                todo!()
-            } else {
-                let names = parse_names(data);
-                idx += 1;
+        for _ in 0..self.get_header().qdcount.get() {
+            let mut name_idx = idx;
+            let mut len = u16::from_be_bytes(data[name_idx..name_idx + 1].try_into().unwrap());
+            let mut jumped = false;
 
-                let rtype = match u16::from_be_bytes(data[idx..idx + 1].try_into().unwrap()) {
-                    1 => RType::A,
-                    2 => RType::NS,
-                    3 => RType::MD,
-                    _ => unimplemented!(),
-                };
-
-                idx += 2;
-
-                let class = match u16::from_be_bytes(data[idx..idx + 1].try_into().unwrap()) {
-                    1 => Class::IN,
-                    _ => unimplemented!(),
-                };
-
-                idx += 2;
-
-                questions.push(Question {
-                    names,
-                    rtype,
-                    class,
-                });
+            // search name fields
+            loop {
+                if len & NAME_PTR_MASK == NAME_PTR_MASK {
+                    jumped = true;
+                    name_idx = (len ^ NAME_PTR_MASK) as usize;
+                    len = u16::from_be_bytes(data[name_idx..name_idx + 1].try_into().unwrap());
+                } else {
+                    break;
+                }
             }
+
+            idx += 2;
+
+            if !jumped {
+                // if we didnt have to jump, we iterate over the name field
+                while len != 0 {
+                    idx += len as usize;
+                    len = u16::from_be_bytes(data[idx..idx + 1].try_into().unwrap());
+                    idx += 2;
+                }
+            }
+
+            let rtype = match u16::from_be_bytes(data[idx..idx + 1].try_into().unwrap()) {
+                1 => RType::A,
+                2 => RType::NS,
+                3 => RType::MD,
+                _ => unimplemented!(),
+            };
+
+            idx += 2;
+
+            let class = match u16::from_be_bytes(data[idx..idx + 1].try_into().unwrap()) {
+                1 => Class::IN,
+                _ => unimplemented!(),
+            };
+
+            idx += 2;
+
+            questions.push(Question {
+                data,
+                idx: name_idx,
+                rtype,
+                class,
+            });
         }
         questions.into_iter()
     }
@@ -69,18 +89,16 @@ impl DnsPacket {
     }
 }
 
-fn parse_names(data: &[u8]) -> Vec<Label<'_>> {
-    let mut names = vec![];
-    let mut idx = 0;
-    let mut len = data[0];
+/// finds the first byte of the actual name
+fn find_name_idx(data: &[u8], start: usize) -> usize {
+    let mut idx = start;
+    let mut len_field = u16::from_be_bytes(data[idx..idx + 1].try_into().unwrap());
 
-    while len != 0 {
-        idx += 1;
-        names.push(Label::from_slice(&data[idx..idx + len as usize]));
-        idx += len as usize;
-        len = data[idx];
+    while len_field & NAME_PTR_MASK != 0 {
+        idx = (len_field & NAME_PTR_MASK) as usize;
+        len_field = u16::from_be_bytes(data[idx..idx + 1].try_into().unwrap());
     }
-    names
+    idx
 }
 
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable)]
@@ -103,17 +121,7 @@ impl HeaderFlags {
         flags |= (tr as u16) << 9;
         flags |= (rd as u16) << 8;
         flags |= (ra as u16) << 7;
-
-        let rc = match rc {
-            RCode::NoError => 0,
-            RCode::FormatError => 1,
-            RCode::ServerFailure => 2,
-            RCode::NameError => 3,
-            RCode::NotImplemented => 4,
-            RCode::Refused => 5,
-        };
-
-        flags |= rc;
+        flags |= rc as u16;
 
         HeaderFlags(U16::from(flags))
     }
@@ -212,12 +220,12 @@ pub enum Opcode {
 }
 
 pub enum RCode {
-    NoError,
-    FormatError,
-    ServerFailure,
-    NameError,
-    NotImplemented,
-    Refused,
+    NoError = 0,
+    FormatError = 1,
+    ServerFailure = 2,
+    NameError = 3,
+    NotImplemented = 4,
+    Refused = 5,
 }
 
 pub enum QR {
@@ -229,38 +237,83 @@ pub struct Label<'a>(&'a str);
 
 impl<'a> Label<'a> {
     fn from_slice(data: &'a [u8]) -> Self {
-        Label(str::from_utf8(data).expect("this has to work"))
+        debug_assert!(!data.is_empty());
+        // SAFETY: names are guaranteed valid ASCII chars
+        Label(unsafe { str::from_utf8_unchecked(data) })
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0
+    }
+}
+
+impl<'a> AsRef<str> for Label<'a> {
+    fn as_ref(&self) -> &str {
+        self.0
     }
 }
 
 pub struct Question<'a> {
-    names: Vec<Label<'a>>,
+    data: &'a [u8],
+    // idx of the name
+    idx: usize,
     // 2 bytes - field is named "type", record type
-    rtype: RType,
+    pub rtype: RType,
     // class
-    class: Class,
+    pub class: Class,
 }
 
-enum QType {}
+impl<'a> Question<'a> {
+    pub fn names(&self) -> impl Iterator<Item = Label<'_>> {
+        LabelIter {
+            data: self.data,
+            idx: self.idx,
+        }
+    }
+}
+
+pub struct LabelIter<'a> {
+    data: &'a [u8],
+    idx: usize,
+}
+
+impl<'a> Iterator for LabelIter<'a> {
+    type Item = Label<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        debug_assert!(!self.data.is_empty());
+
+        let len = u16::from_be_bytes(self.data[self.idx..self.idx + 2].try_into().unwrap());
+        if len == 0 || self.idx >= self.data.len() {
+            return None;
+        }
+        let label = Label::from_slice(&self.data[self.idx + 2..self.idx + 2 + len as usize]);
+        self.idx += len as usize + 2;
+
+        Some(label)
+    }
+}
+
+pub enum QType {}
 
 pub struct Record<'a> {
     names: Vec<Label<'a>>,
     // 2 bytes - field is named "type", record type
-    rtype: RType,
-    class: Class,
+    pub rtype: RType,
+    pub class: Class,
     // Time-To-Live, i.e. how long a record can be cached before it should be requeried.
-    ttl: u32,
+    pub ttl: u32,
     // Length of the record type specific data.
-    len: u16,
+    pub len: u16,
 }
 
-enum RType {
+pub enum RType {
     A = 1,
     NS = 2,
     MD = 3,
 }
 
-enum Class {
+pub enum Class {
     IN = 1,
 }
 
@@ -274,5 +327,15 @@ mod test {
 
         assert_eq!(f.get(), 0x8180);
         assert_eq!(f.as_bytes(), &[0x81, 0x80]);
+    }
+
+    struct Foo<'a>(&'a str);
+
+    #[test]
+    fn lifetime_test() {
+        let mut s = String::from("hello");
+        let f = Foo(&s);
+        println!("{}", f.0);
+        s.push_str("hello");
     }
 }
