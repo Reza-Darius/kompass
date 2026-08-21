@@ -20,17 +20,17 @@ impl DnsPacket {
         self.0.len()
     }
 
-    pub fn get_header(&self) -> &Header {
+    pub fn header(&self) -> &Header {
         Header::ref_from_bytes(&self.0[..HEADER_SIZE as usize]).unwrap()
     }
 
-    pub fn get_questions(&self) -> impl Iterator<Item = Question<'_>> {
+    pub fn questions(&self) -> impl Iterator<Item = Question<'_>> {
         let data = &self.0;
 
         let mut idx = HEADER_SIZE as usize;
-        let mut questions = vec![];
+        let mut questions = Vec::new();
 
-        for _ in 0..self.get_header().qdcount.get() {
+        for _ in 0..self.header().qdcount.get() {
             let mut name_idx = idx;
             let mut len = u16::from_be_bytes(data[name_idx..name_idx + 1].try_into().unwrap());
             let mut jumped = false;
@@ -83,7 +83,7 @@ impl DnsPacket {
         questions.into_iter()
     }
 
-    pub fn get_records(&self) -> &[Record<'_>] {
+    pub fn records(&self) -> &[Record<'_>] {
         todo!()
     }
 }
